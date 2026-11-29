@@ -3,7 +3,10 @@
 每个专家对应一个 ExpertWorker：
 - 拥有独立的有界等候队列（容量 queue_max）；
 - 单消费者任务，同一时刻该专家只推理一个批次（asyncio.Lock 再兜底）；
-- 可暂停/恢复：暂停期间不再启动新批次，已入队样本保留；
+- 等候名额按“已入队 + 已取出凑批但批次尚未开跑”的样本总数计算，
+  批次开跑后其中的样本才不再占等候名额；
+- 可暂停/恢复：暂停立即生效（不等待在跑批次），暂停期间不再启动新批次，
+  已入队样本保留；凑批结束后、批次开跑前会再次确认未处于暂停状态；
 - 各专家互不阻塞，某个专家暂停不影响其他专家出分。
 
 Orchestrator 负责门控路由与受理规则：
@@ -73,6 +76,9 @@ class ExpertWorker:
         self._batch_size = batch_size
         self._inference_delay = inference_delay_seconds
         self._queue: asyncio.Queue[QueueItem] = asyncio.Queue(maxsize=queue_max)
+        # 已取出凑批、但批次尚未开跑的条数。
+        # 批次开跑前这些样本仍占等候名额（暂停期间也一样），开跑时才让出。
+        self._held = 0
         self._infer_lock = asyncio.Lock()
         # 运行信号：set=运行中，clear=已暂停
         self._running = asyncio.Event()
@@ -89,7 +95,8 @@ class ExpertWorker:
 
     @property
     def queue_depth(self) -> int:
-        return self._queue.qsize()
+        # 等候名额占用 = 队列中等待的 + 已取出凑批但批次尚未开跑的
+        return self._queue.qsize() + self._held
 
     @property
     def paused(self) -> bool:
@@ -99,10 +106,17 @@ class ExpertWorker:
     def running_batch(self) -> bool:
         return self._running_batch
 
+    @property
+    def held(self) -> int:
+        """已取出凑批、批次尚未开跑的条数（仍占等候名额）。"""
+        return self._held
+
     def has_free_slot(self) -> bool:
-        return self._queue.qsize() < self._queue.maxsize
+        return self.queue_depth < self._queue.maxsize
 
     def try_enqueue(self, item: QueueItem) -> bool:
+        if not self.has_free_slot():
+            return False
         try:
             self._queue.put_nowait(item)
             return True
@@ -134,7 +148,7 @@ class ExpertWorker:
         return {
             "expert_id": self.expert_id,
             "paused": self.paused,
-            "queue_depth": self._queue.qsize(),
+            "queue_depth": self.queue_depth,
             "queue_max": self._queue.maxsize,
             "batch_size": self._batch_size,
             "running_batch": self._running_batch,
@@ -147,18 +161,28 @@ class ExpertWorker:
             # 1) 阻塞等待第一条样本
             first = await self._queue.get()
             items: List[QueueItem] = [first]
+            # 已取出但批次尚未开跑：仍占等候名额
+            self._held += 1
+            batch_started = False
             try:
                 # 2) 暂停期间不启动新批次，已入队样本保留
                 await self._running.wait()
                 # 3) 短暂等候以凑成一批（不超过 batch_size）
                 if self._linger > 0:
                     await asyncio.sleep(self._linger)
+                # 4) 凑批期间可能收到暂停：开跑前必须再次确认，
+                #    保证暂停确认之后不会再启动新批次
+                await self._running.wait()
+                # 5) 凑批：按原入队顺序从队列头部取，先取的样本排在前面
                 while len(items) < self._batch_size:
                     try:
                         items.append(self._queue.get_nowait())
                     except asyncio.QueueEmpty:
                         break
-                # 4) 同一时刻该专家只跑一批
+                    self._held += 1
+                # 6) 批次开跑：此后暂停不再影响本批，本批样本让出等候名额
+                self._held -= len(items)
+                batch_started = True
                 self._running_batch = True
                 async with self._infer_lock:
                     if self._inference_delay > 0:
@@ -170,7 +194,7 @@ class ExpertWorker:
                     )
                 self._total_batches += 1
                 self._total_samples += len(items)
-                # 5) 逐条回调上报分数
+                # 7) 逐条回调上报分数（已开跑的批次即使暂停也照常出分）
                 for item, score in zip(items, scores):
                     await self._on_score(item.sample_id, self.expert_id, float(score))
             except asyncio.CancelledError:
@@ -178,6 +202,9 @@ class ExpertWorker:
             except Exception:
                 logger.exception("expert %s batch failed", self.expert_id)
             finally:
+                if not batch_started:
+                    # 未开跑就退出（如关停时被取消）：让出等候名额
+                    self._held -= len(items)
                 self._running_batch = False
                 for _ in items:
                     self._queue.task_done()

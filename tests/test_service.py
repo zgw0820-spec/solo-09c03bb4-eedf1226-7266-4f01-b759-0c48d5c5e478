@@ -222,6 +222,154 @@ async def _case_batching_limits() -> None:
         await orch.stop()
 
 
+# ---------- 暂停竞态：凑批期间收到暂停，确认后不得再开新批 ----------
+
+async def _case_pause_during_linger_blocks_new_batch() -> None:
+    orch = Orchestrator(
+        batch_size=4, queue_max=8, linger_seconds=0.3, inference_delay_seconds=0.0
+    )
+    await orch.start()
+    try:
+        x = _vec(20)
+        decision = orch.pool.route(x)
+        ok, payload = await orch.submit(x)
+        assert ok
+        sid = payload["sample_id"]
+        targets = [orch.worker(e) for e in decision.selected_experts]
+
+        # 等消费者把样本取出、进入凑批等候
+        deadline = asyncio.get_running_loop().time() + 2.0
+        while not all(w.held == 1 for w in targets):
+            assert asyncio.get_running_loop().time() < deadline, "样本未被取出凑批"
+            await asyncio.sleep(0.005)
+        await asyncio.sleep(0.05)  # 让消费者进入 linger 睡眠
+
+        # 凑批期间暂停两个目标专家
+        for e in decision.selected_experts:
+            orch.set_paused(e, True)
+        # 越过凑批时长：暂停确认后不得启动新批次
+        await asyncio.sleep(0.5)
+        for w in targets:
+            assert not w.running_batch, "暂停期间不得开跑新批次"
+            assert w.stats()["total_batches"] == 0, "暂停确认后仍启动了新批次"
+            # 未开跑的样本仍占等候名额
+            assert w.queue_depth == 1 and w.held == 1
+        assert orch.get_status(sid)["status"] == "queued"
+
+        # 恢复后按原入队顺序组批出分
+        for e in decision.selected_experts:
+            orch.set_paused(e, False)
+        status = await _wait_completed(orch, sid)
+        assert status["status"] == "completed"
+    finally:
+        await orch.stop()
+
+
+# ---------- 名额核算：暂停期间已取出未开跑的样本仍占等候名额 ----------
+
+async def _case_held_samples_occupy_slots() -> None:
+    orch = Orchestrator(
+        batch_size=8, queue_max=2, linger_seconds=0.2, inference_delay_seconds=0.0
+    )
+    await orch.start()
+    try:
+        v = _vec(21)
+        decision = orch.pool.route(v)
+        targets = [orch.worker(e) for e in decision.selected_experts]
+        others = [w for w in orch.workers if w.expert_id not in decision.selected_experts]
+
+        # 先暂停目标专家：第一条样本会被取出凑批（held），但批次不会开跑
+        for e in decision.selected_experts:
+            orch.set_paused(e, True)
+
+        ok1, p1 = await orch.submit(v)
+        assert ok1
+        deadline = asyncio.get_running_loop().time() + 2.0
+        while not all(w.held == 1 for w in targets):
+            assert asyncio.get_running_loop().time() < deadline, "样本未被取出凑批"
+            await asyncio.sleep(0.005)
+        # 队列里已看不到它，但等候名额仍被占用
+        for w in targets:
+            assert w.held == 1
+            assert w.queue_depth == 1, "已取出未开跑的样本必须仍占等候名额"
+
+        # 第 2 条占满名额（1 held + 1 queued）
+        ok2, p2 = await orch.submit(v)
+        assert ok2
+        for w in targets:
+            assert w.queue_depth == 2
+
+        # 第 3 条：等候队列已满，必须报忙，且两边都不入队
+        ok3, p3 = await orch.submit(v)
+        assert not ok3, "名额已满时不得超额接单"
+        assert set(p3["busy_experts"]) == set(decision.selected_experts)
+        for w in orch.workers:
+            assert w.queue_depth <= 2, "拒收的样本不得残留在任一队列"
+        for w in others:
+            assert w.queue_depth == 0
+
+        # 恢复后两条已受理样本都能出分
+        for e in decision.selected_experts:
+            orch.set_paused(e, False)
+        for sid in (p1["sample_id"], p2["sample_id"]):
+            status = await _wait_completed(orch, sid)
+            assert status["status"] == "completed"
+    finally:
+        await orch.stop()
+
+
+# ---------- 暂停语义：不等待在跑批次；在跑批次照常出分；暂停期间不开新批 ----------
+
+async def _case_pause_does_not_wait_for_running_batch() -> None:
+    orch = Orchestrator(
+        batch_size=2, queue_max=8, linger_seconds=0.0, inference_delay_seconds=0.3
+    )
+    await orch.start()
+    try:
+        v = _vec(30)
+        decision = orch.pool.route(v)
+        ok, payload = await orch.submit(v)
+        assert ok
+        sid1 = payload["sample_id"]
+        targets = [orch.worker(e) for e in decision.selected_experts]
+
+        # 等批次开跑（进入模拟推理耗时）
+        deadline = asyncio.get_running_loop().time() + 2.0
+        while not all(w.running_batch for w in targets):
+            assert asyncio.get_running_loop().time() < deadline, "批次未开跑"
+            await asyncio.sleep(0.005)
+
+        # 批次在跑时暂停：立即生效，不等待在跑批次出分
+        loop = asyncio.get_running_loop()
+        t0 = loop.time()
+        for e in decision.selected_experts:
+            orch.set_paused(e, True)
+        assert loop.time() - t0 < 0.1, "暂停请求必须立即生效"
+        for w in targets:
+            assert w.paused
+
+        # 已开跑的批次照常出分
+        status1 = await _wait_completed(orch, sid1, timeout=3.0)
+        assert status1["status"] == "completed"
+
+        # 暂停期间新受理的样本不启动新批次
+        ok2, payload2 = await orch.submit(v)
+        assert ok2
+        sid2 = payload2["sample_id"]
+        await asyncio.sleep(0.4)  # 超过推理耗时
+        assert orch.get_status(sid2)["status"] != "completed"
+        for w in targets:
+            assert w.stats()["total_batches"] == 1, "暂停期间不得启动新批次"
+
+        # 恢复后积压样本继续处理
+        for e in decision.selected_experts:
+            orch.set_paused(e, False)
+        status2 = await _wait_completed(orch, sid2)
+        assert status2["status"] == "completed"
+    finally:
+        await orch.stop()
+
+
 # ---------- HTTP API 全流程 ----------
 
 async def _case_http_api() -> None:
@@ -278,6 +426,9 @@ async def _run_async_cases() -> None:
     await _case_submit_and_score()
     await _case_reject_when_either_queue_full()
     await _case_paused_expert_does_not_block_others()
+    await _case_pause_during_linger_blocks_new_batch()
+    await _case_held_samples_occupy_slots()
+    await _case_pause_does_not_wait_for_running_batch()
     await _case_batching_limits()
     await _case_http_api()
 
